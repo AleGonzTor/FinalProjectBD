@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 import psycopg
 from datetime import date
 from decimal import Decimal
@@ -43,6 +43,14 @@ class DatosEmpleado(BaseModel):
     fecha_nacimiento: date
     id_departamento: int
 
+class DatosSolicitudMantenimiento(BaseModel):
+    falla_descripcion: str = Field(min_length=1, max_length=255)
+    id_habitacion: int
+    id_empleado_responsable: int
+    id_empleado_reporta: int | None = None
+    id_insumo: int | None = None
+    observaciones: str | None = Field(default=None, max_length=255)
+
 @app.post("/huesped")
 def crear_huesped(datos: DatosHuesped):
     with psycopg.connect(dbname=database, user=admin, password=pswrd, host="localhost") as db:
@@ -73,6 +81,73 @@ def crear_empleado(datos: DatosEmpleado):
             )
             id_empleado = sql.fetchone()[0]
     return {"id_empleado": id_empleado}
+
+@app.post("/solicitudes-mantenimiento")
+def crear_solicitud_mantenimiento(datos: DatosSolicitudMantenimiento):
+    with psycopg.connect(dbname=database, user=admin, password=pswrd, host="localhost") as db:
+        with db.cursor() as sql:
+            sql.execute(
+                "SELECT id_habitacion FROM habitacion WHERE id_habitacion = %s FOR UPDATE",
+                (datos.id_habitacion,),
+            )
+            if sql.fetchone() is None:
+                raise HTTPException(status_code=404, detail="No se encontró la habitación")
+
+            sql.execute(
+                """INSERT INTO solicitud_mantenimiento
+                   (falla_descripcion, estado, id_habitacion, id_empleado_reporta)
+                   VALUES (%s, 'E', %s, %s) RETURNING id_solicitud""",
+                (datos.falla_descripcion, datos.id_habitacion, datos.id_empleado_reporta),
+            )
+            id_solicitud = sql.fetchone()[0]
+
+            sql.execute(
+                """INSERT INTO orden_trabajo
+                   (fecha_inicio, observaciones, id_solicitud, id_empleado_responsable, id_insumo)
+                   VALUES (CURRENT_DATE, %s, %s, %s, %s) RETURNING id_orden""",
+                (datos.observaciones, id_solicitud, datos.id_empleado_responsable, datos.id_insumo),
+            )
+            id_orden = sql.fetchone()[0]
+            sql.execute(
+                "UPDATE habitacion SET estado = 'M' WHERE id_habitacion = %s",
+                (datos.id_habitacion,),
+            )
+
+    return {"id_solicitud": id_solicitud, "id_orden": id_orden, "estado_habitacion": "M"}
+
+@app.put("/solicitudes-mantenimiento/{id_solicitud}/cerrar")
+def cerrar_solicitud_mantenimiento(id_solicitud: int):
+    with psycopg.connect(dbname=database, user=admin, password=pswrd, host="localhost") as db:
+        with db.cursor() as sql:
+            sql.execute(
+                "SELECT id_habitacion, estado FROM solicitud_mantenimiento WHERE id_solicitud = %s FOR UPDATE",
+                (id_solicitud,),
+            )
+            solicitud = sql.fetchone()
+            if solicitud is None:
+                raise HTTPException(status_code=404, detail="La solicitud no existe.")
+            if solicitud[1] == "R":
+                raise HTTPException(status_code=409, detail="La solicitud ya fue atendida.")
+
+            sql.execute(
+                """UPDATE orden_trabajo SET fecha_fin = CURRENT_TIMESTAMP
+                   WHERE id_solicitud = %s AND fecha_fin IS NULL""",
+                (id_solicitud,),
+            )
+            ordenes_cerradas = sql.rowcount
+            if ordenes_cerradas == 0:
+                raise HTTPException(status_code=409, detail="La solicitud no está abierta.")
+
+            sql.execute(
+                "UPDATE solicitud_mantenimiento SET estado = 'R' WHERE id_solicitud = %s",
+                (id_solicitud,),
+            )
+            sql.execute(
+                "UPDATE habitacion SET estado = 'D' WHERE id_habitacion = %s",
+                (solicitud[0],),
+            )
+
+    return {"mensaje": "Solicitud cerrada", "ordenes_cerradas": ordenes_cerradas, "estado_habitacion": "D"}
 
 @app.post("/reserva")
 def reserva(datos: DatosReserva):
