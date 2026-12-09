@@ -1,9 +1,12 @@
+import csv
+import io
 from fastapi import FastAPI, HTTPException
 import psycopg
 from datetime import date
 from decimal import Decimal
 from pydantic import BaseModel, Field
 from typing import Literal
+from fastapi.responses import StreamingResponse
 
 app = FastAPI()
 
@@ -50,6 +53,53 @@ class DatosSolicitudMantenimiento(BaseModel):
     id_empleado_reporta: int | None = None
     id_insumo: int | None = None
     observaciones: str | None = Field(default=None, max_length=255)
+
+
+def exportar_csv(consulta: str, nombre_archivo: str):
+    with psycopg.connect(dbname=database, user=admin, password=pswrd, host="localhost") as db:
+        with db.cursor() as sql:
+            sql.execute(consulta)
+            encabezados = [columna.name for columna in sql.description]
+            filas = sql.fetchall()
+
+    archivo = io.StringIO()
+    archivo.write("\ufeff")  # Facilita que Excel reconozca el texto UTF-8.
+    escritor = csv.writer(archivo)
+    escritor.writerow(encabezados)
+    escritor.writerows(filas)
+    archivo.seek(0)
+    return StreamingResponse(
+        iter([archivo.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={nombre_archivo}"},
+    )
+
+
+@app.get("/reporte/ingresos.csv")
+def reporte_ingresos_csv():
+    consulta = """SELECT metodo_pago,
+        COUNT(*) FILTER (WHERE estado = 'C') AS pagos_cobrados,
+        COALESCE(SUM(monto) FILTER (WHERE estado = 'C'), 0) AS total_cobrado,
+        COALESCE(SUM(monto) FILTER (WHERE estado = 'P'), 0) AS total_pendiente
+        FROM pago
+        GROUP BY metodo_pago
+        HAVING COALESCE(SUM(monto) FILTER (WHERE estado = 'C'), 0) > 0
+        ORDER BY total_cobrado DESC"""
+    return exportar_csv(consulta, "ingresos_por_metodo.csv")
+
+
+@app.get("/reporte/mantenimiento.csv")
+def reporte_mantenimiento_csv():
+    consulta = """SELECT e.id_empleado,
+        e.nombre || ' ' || e.apellido AS empleado,
+        COUNT(*) FILTER (WHERE ot.fecha_fin IS NULL) AS ordenes_abiertas,
+        COUNT(*) AS total_ordenes
+        FROM orden_trabajo ot
+        JOIN empleado e ON e.id_empleado = ot.id_empleado_responsable
+        GROUP BY e.id_empleado, e.nombre, e.apellido
+        HAVING COUNT(*) FILTER (WHERE ot.fecha_fin IS NULL) > 0
+        ORDER BY ordenes_abiertas DESC"""
+    return exportar_csv(consulta, "mantenimiento_pendiente_por_empleado.csv")
 
 @app.post("/huesped")
 def crear_huesped(datos: DatosHuesped):
